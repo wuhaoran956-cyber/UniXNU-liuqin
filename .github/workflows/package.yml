@@ -569,7 +569,18 @@ jobs:
           # The macos-15 image of 2026-08 no longer carries the lld keg; the formula
           # links to /usr/local/opt/lld, which is LLD_KEG.
           if [ ! -x "${LLD_KEG}/bin/lld-link" ]; then
-            brew install lld
+            # Homebrew dropped Intel macOS bottles for lld 23.x; use official LLVM 19.1.7 macOS-X64 prebuilt lld
+            curl -fSL -o "${RUNNER_TEMP}/llvm19.tar.xz" \
+              "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz"
+            mkdir -p "${RUNNER_TEMP}/llvm19"
+            tar -xJf "${RUNNER_TEMP}/llvm19.tar.xz" -C "${RUNNER_TEMP}/llvm19" --strip-components=1 \
+              'LLVM-19.1.7-macOS-X64/bin/lld*' 'LLVM-19.1.7-macOS-X64/bin/ld64.lld' 'LLVM-19.1.7-macOS-X64/bin/ld.lld' 'LLVM-19.1.7-macOS-X64/lib'
+            rm -f "${RUNNER_TEMP}/llvm19.tar.xz"
+            sudo mkdir -p "${LLD_KEG}/bin"
+            sudo cp -a "${RUNNER_TEMP}/llvm19/lib" "${LLD_KEG}/lib"
+            sudo cp -a "${RUNNER_TEMP}/llvm19/bin/"* "${LLD_KEG}/bin/"
+            "${LLD_KEG}/bin/lld-link" --version
+            "${LLD_KEG}/bin/ld64.lld" --version
             ls "${LLD_KEG}/bin/"
           fi
           ok=1
