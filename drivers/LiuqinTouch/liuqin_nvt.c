@@ -949,7 +949,7 @@ static struct {
 	uint32_t x, y;
 } contact[NVT_FINGERS];
 static struct {
-	uint32_t polls, reads, failed, touches, recoveries;
+	uint32_t polls, reads, failed, touches, recoveries, soft_acks;
 } seen;
 
 static void
@@ -1014,6 +1014,17 @@ lift_all(void)
 	}
 }
 
+static bool
+any_finger_down(void)
+{
+	for (uint32_t id = 0; id < NVT_FINGERS; id++) {
+		if (contact[id].down) {
+			return true;
+		}
+	}
+	return false;
+}
+
 /* ---- bring-up -------------------------------------------------------------------------------------- */
 
 static const uint8_t *firmware;
@@ -1065,7 +1076,8 @@ touch_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	uint32_t hz = 8000000, period_ms = 8;
 	uint8_t point[NVT_POINT_LEN];
-	uint64_t last_summary = 0;
+	uint64_t last_summary = 0, last_health = 0;
+	unsigned stuck_cnt = 0, dead_state_cnt = 0;
 
 	(void)PE_parse_boot_argn("liuqin_touch_hz", &hz, sizeof(hz));
 	(void)PE_parse_boot_argn("liuqin_touch_page_us", &page_delay_us, sizeof(page_delay_us));
@@ -1118,41 +1130,106 @@ touch_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	printf(TAG "ready: %s, polling every %u ms, span %u x %u, flip %u\n", firmware_name, period_ms, span_x, span_y,
 	    flip);
+	last_health = mach_absolute_time();
 	for (;;) {
 		uint64_t now = mach_absolute_time(), ns;
 
 		seen.polls++;
-		if ((seen.polls & 0x7fu) == 0) {
-			/* Keep EVENT_FW_STATUS cleared periodically so NT36532 does not enter its ~18 s stuck loop. */
-			(void)nvt_write8(NVT_EVENT_BUF + EVENT_FW_STATUS, 0);
-		}
 		if (nvt_read(NVT_EVENT_BUF, point, sizeof(point))) {
 			bool esd = true, stuck = true;
 
 			seen.reads++;
 			for (int i = 0; i < 6; i++) {
-				esd &= point[i] == 0x77;
-				stuck &= point[i] == 0xfd;
+				if (point[i] != 0x77) {
+					esd = false;
+				}
+				if (point[i] != 0xfd && point[i] != 0xfe) {
+					stuck = false;
+				}
 			}
-			if (esd || (stuck && (seen.polls & 0x3fu) == 0)) {
-				/* Firmware ESD/watchdog (0x77) or stuck scan loop (0xfd): download again. */
+			if (esd) {
+				stuck_cnt = 0;
+				dead_state_cnt = 0;
 				seen.recoveries++;
 				lift_all();
 				printf(TAG "firmware asks for recovery (%#x); downloading again\n", point[0]);
 				if (image_download(firmware, firmware_size)) {
 					nvt_after_boot();
 				}
+				last_health = mach_absolute_time();
+			} else if (stuck) {
+				stuck_cnt++;
+				if (stuck_cnt >= 10) {
+					bool still_stuck = true;
+
+					stuck_cnt = 0;
+					/* Try lightweight status handshake before a ~1.3 s full SRAM redownload. */
+					(void)nvt_write8(NVT_EVENT_BUF + EVENT_FW_STATUS, 0);
+					sleep_ms(5);
+					if (nvt_read(NVT_EVENT_BUF, point, sizeof(point))) {
+						seen.reads++;
+						for (int i = 0; i < 6; i++) {
+							if (point[i] != 0xfd && point[i] != 0xfe) {
+								still_stuck = false;
+							}
+						}
+					}
+					if (!still_stuck) {
+						seen.soft_acks++;
+						dead_state_cnt = 0;
+						report(point);
+					} else {
+						dead_state_cnt = 0;
+						seen.recoveries++;
+						lift_all();
+						printf(TAG "firmware asks for recovery (%#x); downloading again\n", point[0]);
+						if (image_download(firmware, firmware_size)) {
+							nvt_after_boot();
+						}
+						last_health = mach_absolute_time();
+					}
+				}
 			} else {
+				stuck_cnt = 0;
 				report(point);
 			}
 		} else {
 			seen.failed++;
 		}
+		absolutetime_to_nanoseconds(now - last_health, &ns);
+		if (ns >= 2ull * NSEC_PER_SEC && !any_finger_down()) {
+			uint8_t fw_st = 0, rst_st = 0;
+
+			last_health = now;
+			if (nvt_read(NVT_EVENT_BUF + EVENT_FW_STATUS, &fw_st, 1)) {
+				if (fw_st != 0 && (fw_st & 0xf0u) != 0xa0u) {
+					(void)nvt_write8(NVT_EVENT_BUF + EVENT_FW_STATUS, 0);
+				}
+			}
+			if (nvt_read(NVT_EVENT_BUF + EVENT_RESET_COMPLETE, &rst_st, 1)) {
+				if (rst_st < RESET_STATE_INIT || rst_st > RESET_STATE_MAX) {
+					dead_state_cnt++;
+					if (dead_state_cnt >= 2) {
+						dead_state_cnt = 0;
+						stuck_cnt = 0;
+						seen.recoveries++;
+						lift_all();
+						printf(TAG "firmware stopped scanning (state %#x); downloading again\n", rst_st);
+						if (image_download(firmware, firmware_size)) {
+							nvt_after_boot();
+						}
+						last_health = mach_absolute_time();
+					}
+				} else {
+					dead_state_cnt = 0;
+				}
+			}
+		}
 		absolutetime_to_nanoseconds(now - last_summary, &ns);
 		if (ns >= 60ull * NSEC_PER_SEC) {
 			last_summary = now;
-			printf(TAG "polls %u, reads %u, failed %u, touches %u, recoveries %u\n", seen.polls, seen.reads,
-			    seen.failed, seen.touches, seen.recoveries);
+			printf(TAG "polls %u, reads %u, failed %u, touches %u, recoveries %u, acks %u\n", seen.polls,
+			    seen.reads, seen.failed, seen.touches, seen.recoveries, seen.soft_acks);
 		}
 		sleep_ms(period_ms);
 	}
